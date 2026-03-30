@@ -1,0 +1,1152 @@
+fastapi==0.115.5
+uvicorn[standard]==0.32.0
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+python-dotenv==1.0.1
+jinja2==3.1.4
+python-multipart==0.0.17
+apscheduler==3.10.4
+email-validator==2.2.0
+pydantic-settings==2.6.1
+
+APP_BASE_URL=https://your-app.onrender.com
+APP_ENV=production
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=change-me
+SECRET_KEY=change-me-please
+DATABASE_URL=sqlite:///./sales_agent.db
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=you@example.com
+SMTP_PASSWORD=your-app-password
+FROM_NAME=Your Name
+FROM_EMAIL=you@example.com
+IMAP_HOST=imap.gmail.com
+IMAP_PORT=993
+IMAP_USERNAME=you@example.com
+IMAP_PASSWORD=your-app-password
+CHECK_INTERVAL_MINUTES=5
+FOLLOWUP_GAPS_DAYS=5,12,19
+DEFAULT_SEND_HOUR=9
+DEFAULT_TIMEZONE=UTC
+
+services:
+  - type: web
+    name: ai-sales-agent
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ai-sales-agent-db
+          property: connectionString
+      - key: APP_BASE_URL
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: 587
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: FROM_NAME
+        sync: false
+      - key: FROM_EMAIL
+        sync: false
+      - key: IMAP_HOST
+        sync: false
+      - key: IMAP_PORT
+        value: 993
+      - key: IMAP_USERNAME
+        sync: false
+      - key: IMAP_PASSWORD
+        sync: false
+      - key: CHECK_INTERVAL_MINUTES
+        value: 5
+      - key: FOLLOWUP_GAPS_DAYS
+        value: 5,12,19
+      - key: DEFAULT_SEND_HOUR
+        value: 9
+      - key: DEFAULT_TIMEZONE
+        value: UTC
+
+databases:
+  - name: ai-sales-agent-db
+    plan: basic-256mb
+
+# AI Sales Agent — Render Ready
+
+A deployable FastAPI app for outbound email automation.
+
+## What it does
+- Import leads manually or by CSV
+- Create reusable email sequences with 1 initial email + 3 follow-ups
+- Automatically send emails on schedule
+- Stop follow-ups when a reply is detected
+- Track sent emails, unique opens, reply rate, and template performance
+- Simple dashboard for daily use
+
+## Before you deploy
+For Gmail, turn on 2-Step Verification and create an **App Password**. Use that app password for both SMTP and IMAP.
+
+## Render deploy
+1. Create a new Render **Blueprint** service and connect this repo/folder.
+2. Render will read `render.yaml`.
+3. Fill in these env vars in Render:
+   - `APP_BASE_URL` = your final Render URL, for example `https://ai-sales-agent.onrender.com`
+   - `ADMIN_USERNAME`
+   - `ADMIN_PASSWORD`
+   - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`
+   - `FROM_NAME`, `FROM_EMAIL`
+   - `IMAP_HOST`, `IMAP_PORT`, `IMAP_USERNAME`, `IMAP_PASSWORD`
+4. Deploy.
+5. Open `/login`, sign in, then go to `/dashboard`.
+
+## Local run
+```bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app --reload
+```
+
+## Main screens
+- `/login` — basic auth-style session login
+- `/dashboard` — overview + quick actions
+- `/leads` — add/import/manage leads
+- `/templates` — create sequences
+- `/metrics` — performance breakdown
+- `/docs` — API docs
+
+## Important notes
+- Open tracking relies on an image pixel. Some inboxes block images, so open rate is always an estimate.
+- Reply detection uses IMAP and email threading headers. It works well for normal replies but is not perfect across every mail client.
+- Success rate is calculated as replied leads / leads enrolled for a template.
+- This app is designed for responsible outbound. Warm your domain and keep your sending volume sensible.
+
+
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file='.env', extra='ignore')
+
+    app_base_url: str = 'http://localhost:8000'
+    app_env: str = 'development'
+    admin_username: str = 'admin'
+    admin_password: str = 'change-me'
+    secret_key: str = 'change-me-please'
+
+    database_url: str = 'sqlite:///./sales_agent.db'
+
+    smtp_host: str = 'smtp.gmail.com'
+    smtp_port: int = 587
+    smtp_username: str = ''
+    smtp_password: str = ''
+    from_name: str = ''
+    from_email: str = ''
+
+    imap_host: str = 'imap.gmail.com'
+    imap_port: int = 993
+    imap_username: str = ''
+    imap_password: str = ''
+
+    check_interval_minutes: int = 5
+    followup_gaps_days: str = '5,12,19'
+    default_send_hour: int = 9
+    default_timezone: str = 'UTC'
+
+    def parsed_followup_gaps(self) -> list[int]:
+        parts = [p.strip() for p in self.followup_gaps_days.split(',') if p.strip()]
+        values = [int(p) for p in parts]
+        if len(values) != 3:
+            raise ValueError('FOLLOWUP_GAPS_DAYS must have exactly 3 comma-separated integers')
+        return values
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from app.config import get_settings
+
+settings = get_settings()
+connect_args = {'check_same_thread': False} if settings.database_url.startswith('sqlite') else {}
+engine = create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+from datetime import datetime
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class Template(Base, TimestampMixin):
+    __tablename__ = 'templates'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    audience: Mapped[str] = mapped_column(String(200), default='General')
+    subject: Mapped[str] = mapped_column(String(255))
+    email_1: Mapped[str] = mapped_column(Text)
+    followup_1: Mapped[str] = mapped_column(Text)
+    followup_2: Mapped[str] = mapped_column(Text)
+    followup_3: Mapped[str] = mapped_column(Text)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    leads = relationship('Lead', back_populates='template')
+
+
+class Lead(Base, TimestampMixin):
+    __tablename__ = 'leads'
+    __table_args__ = (UniqueConstraint('email', 'template_id', name='uq_lead_email_template'),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    first_name: Mapped[str] = mapped_column(String(120), default='')
+    last_name: Mapped[str] = mapped_column(String(120), default='')
+    company: Mapped[str] = mapped_column(String(200), default='')
+    job_title: Mapped[str] = mapped_column(String(200), default='')
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    source: Mapped[str] = mapped_column(String(200), default='Manual')
+    custom_line: Mapped[str] = mapped_column(Text, default='')
+    status: Mapped[str] = mapped_column(String(50), default='active', index=True)
+    enrolled: Mapped[bool] = mapped_column(Boolean, default=False)
+    template_id: Mapped[int | None] = mapped_column(ForeignKey('templates.id'), nullable=True)
+    next_step: Mapped[int] = mapped_column(Integer, default=0)
+    next_send_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default='')
+
+    template = relationship('Template', back_populates='leads')
+    emails = relationship('SentEmail', back_populates='lead', cascade='all, delete-orphan')
+
+
+class SentEmail(Base, TimestampMixin):
+    __tablename__ = 'sent_emails'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    lead_id: Mapped[int] = mapped_column(ForeignKey('leads.id'), index=True)
+    template_id: Mapped[int | None] = mapped_column(ForeignKey('templates.id'), nullable=True)
+    sequence_step: Mapped[int] = mapped_column(Integer)  # 0 initial, 1-3 followups
+    recipient: Mapped[str] = mapped_column(String(255), index=True)
+    subject: Mapped[str] = mapped_column(String(255))
+    body_rendered: Mapped[str] = mapped_column(Text)
+    provider_message_id: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    tracking_id: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    opened: Mapped[bool] = mapped_column(Boolean, default=False)
+    open_count: Mapped[int] = mapped_column(Integer, default=0)
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reply_detected: Mapped[bool] = mapped_column(Boolean, default=False)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    lead = relationship('Lead', back_populates='emails')
+
+
+class AppState(Base):
+    __tablename__ = 'app_state'
+
+    key: Mapped[str] = mapped_column(String(120), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default='')
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+from fastapi import Depends, HTTPException, Request, status
+from itsdangerous import URLSafeSerializer, BadSignature
+
+from app.config import get_settings
+
+COOKIE_NAME = 'sales_agent_session'
+
+
+def _serializer():
+    settings = get_settings()
+    return URLSafeSerializer(settings.secret_key, salt='sales-agent-login')
+
+
+def create_session_value(username: str) -> str:
+    return _serializer().dumps({'username': username})
+
+
+def get_current_user(request: Request):
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={'Location': '/login'})
+    try:
+        data = _serializer().loads(token)
+        return data['username']
+    except BadSignature:
+        raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={'Location': '/login'})
+
+
+def require_user(user: str = Depends(get_current_user)):
+    return user
+
+from __future__ import annotations
+
+import html
+import smtplib
+import ssl
+import uuid
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid
+from typing import Optional
+
+from app.config import get_settings
+
+settings = get_settings()
+
+
+def render_body(template_text: str, lead, tracking_id: Optional[str] = None) -> str:
+    text = template_text
+    replacements = {
+        '{{first_name}}': lead.first_name or '',
+        '{{last_name}}': lead.last_name or '',
+        '{{company}}': lead.company or '',
+        '{{job_title}}': lead.job_title or '',
+        '{{email}}': lead.email or '',
+        '{{custom_line}}': lead.custom_line or '',
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+
+    html_body = '<html><body style="font-family:Arial,sans-serif;line-height:1.6;color:#111">'
+    for block in text.split('\n'):
+        html_body += f'<p>{html.escape(block) if block.strip() else "&nbsp;"}</p>'
+    if tracking_id:
+        pixel_url = f"{settings.app_base_url.rstrip('/')}/track/open/{tracking_id}.png"
+        html_body += f'<img src="{pixel_url}" width="1" height="1" style="display:none" alt="" />'
+    html_body += '</body></html>'
+    return html_body
+
+
+def send_email(to_email: str, subject: str, html_body: str, reply_to_message_id: str | None = None) -> str:
+    if not all([settings.smtp_username, settings.smtp_password, settings.smtp_host, settings.from_email]):
+        raise RuntimeError('SMTP settings are incomplete')
+
+    msg = EmailMessage()
+    msg['Subject'] = subject
+    msg['From'] = formataddr((settings.from_name or settings.from_email, settings.from_email))
+    msg['To'] = to_email
+    provider_message_id = make_msgid(domain=settings.from_email.split('@')[-1])
+    msg['Message-ID'] = provider_message_id
+    if reply_to_message_id:
+        msg['In-Reply-To'] = reply_to_message_id
+        msg['References'] = reply_to_message_id
+    msg.set_content('This email contains HTML content. Please view it in an HTML-capable client.')
+    msg.add_alternative(html_body, subtype='html')
+
+    context = ssl.create_default_context()
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port) as server:
+        server.starttls(context=context)
+        server.login(settings.smtp_username, settings.smtp_password)
+        server.send_message(msg)
+    return provider_message_id
+
+
+def new_tracking_id() -> str:
+    return uuid.uuid4().hex
+
+from __future__ import annotations
+
+import email
+import imaplib
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.email_utils import new_tracking_id, render_body, send_email
+from app.models import AppState, Lead, SentEmail, Template
+
+settings = get_settings()
+
+
+def _now_local() -> datetime:
+    try:
+        return datetime.now(ZoneInfo(settings.default_timezone))
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def utcnow() -> datetime:
+    return datetime.utcnow()
+
+
+def schedule_for_today_or_tomorrow() -> datetime:
+    now = _now_local()
+    scheduled = now.replace(hour=settings.default_send_hour, minute=0, second=0, microsecond=0)
+    if scheduled <= now:
+        scheduled = scheduled + timedelta(days=1)
+    return scheduled.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def enroll_lead(db: Session, lead: Lead, template: Template):
+    lead.template_id = template.id
+    lead.enrolled = True
+    lead.status = 'active'
+    lead.next_step = 0
+    lead.next_send_at = schedule_for_today_or_tomorrow()
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    return lead
+
+
+def mark_replied(db: Session, lead: Lead, reply_time: datetime | None = None):
+    timestamp = reply_time or utcnow()
+    lead.status = 'replied'
+    lead.replied_at = timestamp
+    lead.completed_at = timestamp
+    lead.next_send_at = None
+    db.add(lead)
+    db.query(SentEmail).filter(SentEmail.lead_id == lead.id).update(
+        {SentEmail.reply_detected: True, SentEmail.replied_at: timestamp},
+        synchronize_session=False,
+    )
+    db.commit()
+
+
+def mark_finished(db: Session, lead: Lead):
+    lead.status = 'completed'
+    lead.completed_at = utcnow()
+    lead.next_send_at = None
+    db.add(lead)
+    db.commit()
+
+
+def _step_body(template: Template, step: int) -> str:
+    mapping = {
+        0: template.email_1,
+        1: template.followup_1,
+        2: template.followup_2,
+        3: template.followup_3,
+    }
+    return mapping[step]
+
+
+def send_due_emails(db: Session) -> int:
+    due_leads = (
+        db.query(Lead)
+        .filter(Lead.enrolled.is_(True), Lead.status == 'active', Lead.next_send_at.is_not(None), Lead.next_send_at <= utcnow())
+        .order_by(Lead.next_send_at.asc())
+        .all()
+    )
+    sent_count = 0
+    gaps = settings.parsed_followup_gaps()
+
+    for lead in due_leads:
+        template = lead.template
+        if not template or not template.active:
+            continue
+
+        step = lead.next_step
+        body = _step_body(template, step)
+        tracking_id = new_tracking_id()
+        html_body = render_body(body, lead, tracking_id=tracking_id)
+        parent_message_id = None
+        if step > 0:
+            last_sent = (
+                db.query(SentEmail)
+                .filter(SentEmail.lead_id == lead.id)
+                .order_by(SentEmail.sequence_step.desc())
+                .first()
+            )
+            parent_message_id = last_sent.provider_message_id if last_sent else None
+
+        provider_message_id = send_email(lead.email, template.subject, html_body, reply_to_message_id=parent_message_id)
+
+        sent = SentEmail(
+            lead_id=lead.id,
+            template_id=template.id,
+            sequence_step=step,
+            recipient=lead.email,
+            subject=template.subject,
+            body_rendered=html_body,
+            provider_message_id=provider_message_id,
+            tracking_id=tracking_id,
+        )
+        db.add(sent)
+
+        lead.last_sent_at = utcnow()
+        if step >= 3:
+            lead.next_step = 4
+            lead.status = 'completed'
+            lead.completed_at = utcnow()
+            lead.next_send_at = None
+        else:
+            lead.next_step = step + 1
+            lead.next_send_at = utcnow() + timedelta(days=gaps[step])
+
+        db.add(lead)
+        db.commit()
+        sent_count += 1
+    return sent_count
+
+
+def _get_state(db: Session, key: str, default: str = '') -> str:
+    obj = db.get(AppState, key)
+    return obj.value if obj else default
+
+
+def _set_state(db: Session, key: str, value: str):
+    obj = db.get(AppState, key)
+    if not obj:
+        obj = AppState(key=key, value=value)
+    else:
+        obj.value = value
+    db.add(obj)
+    db.commit()
+
+
+def check_replies(db: Session) -> int:
+    if not all([settings.imap_username, settings.imap_password, settings.imap_host]):
+        return 0
+
+    matched = 0
+    since_date = (_now_local() - timedelta(days=30)).strftime('%d-%b-%Y')
+    mail = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
+    mail.login(settings.imap_username, settings.imap_password)
+    mail.select('INBOX')
+    status, data = mail.search(None, f'(SINCE "{since_date}")')
+    if status != 'OK':
+        mail.logout()
+        return 0
+
+    for msg_num in data[0].split():
+        status, msg_data = mail.fetch(msg_num, '(RFC822)')
+        if status != 'OK' or not msg_data or not msg_data[0]:
+            continue
+        raw_email = msg_data[0][1]
+        message = email.message_from_bytes(raw_email)
+        in_reply_to = str(make_header(decode_header(message.get('In-Reply-To', ''))))
+        references = str(make_header(decode_header(message.get('References', ''))))
+        from_header = str(make_header(decode_header(message.get('From', ''))))
+        combined = f'{in_reply_to} {references}'
+
+        if not combined.strip():
+            continue
+
+        sent_match = (
+            db.query(SentEmail)
+            .join(Lead, Lead.id == SentEmail.lead_id)
+            .filter(
+                func.lower(Lead.email).in_([from_header.lower(), from_header.split('<')[-1].replace('>', '').lower()]),
+            )
+            .all()
+        )
+        sent_map = {item.provider_message_id: item for item in sent_match}
+        found = None
+        for message_id, item in sent_map.items():
+            if message_id and message_id in combined:
+                found = item
+                break
+        if found and found.lead.status == 'active':
+            mark_replied(db, found.lead)
+            matched += 1
+
+    mail.close()
+    mail.logout()
+    _set_state(db, 'last_reply_check_at', utcnow().isoformat())
+    return matched
+
+from __future__ import annotations
+
+import csv
+import io
+from datetime import datetime
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import case, func
+from sqlalchemy.orm import Session, joinedload
+
+from app.auth import COOKIE_NAME, create_session_value, require_user
+from app.automation import check_replies, enroll_lead, send_due_emails, utcnow
+from app.config import get_settings
+from app.database import Base, SessionLocal, engine, get_db
+from app.models import Lead, SentEmail, Template
+
+settings = get_settings()
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title='AI Sales Agent', version='1.0.0')
+app.state.check_interval = settings.check_interval_minutes
+app.mount('/static', StaticFiles(directory='app/static'), name='static')
+templates = Jinja2Templates(directory='app/templates')
+
+scheduler = BackgroundScheduler(timezone='UTC')
+
+
+def scheduled_jobs():
+    db = SessionLocal()
+    try:
+        check_replies(db)
+        send_due_emails(db)
+    finally:
+        db.close()
+
+
+@app.on_event('startup')
+def startup_event():
+    if not scheduler.running:
+        scheduler.add_job(scheduled_jobs, 'interval', minutes=settings.check_interval_minutes, id='sales-agent-loop', replace_existing=True)
+        scheduler.start()
+
+
+@app.on_event('shutdown')
+def shutdown_event():
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+
+
+@app.get('/', response_class=HTMLResponse)
+def root():
+    return RedirectResponse('/dashboard', status_code=302)
+
+
+@app.get('/login', response_class=HTMLResponse)
+def login_page(request: Request):
+    return templates.TemplateResponse('login.html', {'request': request, 'error': None})
+
+
+@app.post('/login', response_class=HTMLResponse)
+def login(request: Request, username: str = Form(...), password: str = Form(...)):
+    if username != settings.admin_username or password != settings.admin_password:
+        return templates.TemplateResponse('login.html', {'request': request, 'error': 'Invalid credentials'})
+    response = RedirectResponse('/dashboard', status_code=302)
+    response.set_cookie(COOKIE_NAME, create_session_value(username), httponly=True, secure=settings.app_env == 'production', samesite='lax')
+    return response
+
+
+@app.get('/logout')
+def logout():
+    response = RedirectResponse('/login', status_code=302)
+    response.delete_cookie(COOKIE_NAME)
+    return response
+
+
+@app.get('/dashboard', response_class=HTMLResponse)
+def dashboard(request: Request, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    metrics = {
+        'total_leads': db.query(func.count(Lead.id)).scalar() or 0,
+        'active_leads': db.query(func.count(Lead.id)).filter(Lead.status == 'active').scalar() or 0,
+        'replied_leads': db.query(func.count(Lead.id)).filter(Lead.status == 'replied').scalar() or 0,
+        'completed_leads': db.query(func.count(Lead.id)).filter(Lead.status == 'completed').scalar() or 0,
+        'sent_emails': db.query(func.count(SentEmail.id)).scalar() or 0,
+        'opened_emails': db.query(func.count(SentEmail.id)).filter(SentEmail.opened.is_(True)).scalar() or 0,
+    }
+    recent_leads = db.query(Lead).options(joinedload(Lead.template)).order_by(Lead.created_at.desc()).limit(10).all()
+    templates_list = db.query(Template).order_by(Template.created_at.desc()).all()
+    return templates.TemplateResponse('dashboard.html', {'request': request, 'metrics': metrics, 'recent_leads': recent_leads, 'templates_list': templates_list, 'user': user})
+
+
+@app.get('/leads', response_class=HTMLResponse)
+def leads_page(request: Request, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    leads = db.query(Lead).options(joinedload(Lead.template)).order_by(Lead.created_at.desc()).all()
+    templates_list = db.query(Template).filter(Template.active.is_(True)).order_by(Template.name.asc()).all()
+    return templates.TemplateResponse('leads.html', {'request': request, 'leads': leads, 'templates_list': templates_list, 'user': user})
+
+
+@app.post('/leads/create')
+def create_lead(
+    first_name: str = Form(''),
+    last_name: str = Form(''),
+    company: str = Form(''),
+    job_title: str = Form(''),
+    email: str = Form(...),
+    source: str = Form('Manual'),
+    custom_line: str = Form(''),
+    template_id: int | None = Form(None),
+    auto_enroll: bool = Form(False),
+    db: Session = Depends(get_db),
+    user: str = Depends(require_user),
+):
+    existing = db.query(Lead).filter(func.lower(Lead.email) == email.lower(), Lead.template_id == template_id).first()
+    if existing:
+        return RedirectResponse('/leads', status_code=302)
+    lead = Lead(first_name=first_name, last_name=last_name, company=company, job_title=job_title, email=email, source=source, custom_line=custom_line, template_id=template_id)
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    if auto_enroll and template_id:
+        template = db.get(Template, template_id)
+        if template:
+            enroll_lead(db, lead, template)
+    return RedirectResponse('/leads', status_code=302)
+
+
+@app.post('/leads/import')
+def import_leads(
+    file: UploadFile = File(...),
+    template_id: int | None = Form(None),
+    auto_enroll: bool = Form(False),
+    db: Session = Depends(get_db),
+    user: str = Depends(require_user),
+):
+    content = file.file.read().decode('utf-8-sig')
+    reader = csv.DictReader(io.StringIO(content))
+    template = db.get(Template, template_id) if template_id else None
+    for row in reader:
+        email_value = (row.get('email') or '').strip()
+        if not email_value:
+            continue
+        exists = db.query(Lead).filter(func.lower(Lead.email) == email_value.lower(), Lead.template_id == template_id).first()
+        if exists:
+            continue
+        lead = Lead(
+            first_name=(row.get('first_name') or '').strip(),
+            last_name=(row.get('last_name') or '').strip(),
+            company=(row.get('company') or '').strip(),
+            job_title=(row.get('job_title') or '').strip(),
+            email=email_value,
+            source=(row.get('source') or 'CSV').strip(),
+            custom_line=(row.get('custom_line') or '').strip(),
+            template_id=template_id,
+        )
+        db.add(lead)
+        db.commit()
+        db.refresh(lead)
+        if auto_enroll and template:
+            enroll_lead(db, lead, template)
+    return RedirectResponse('/leads', status_code=302)
+
+
+@app.post('/leads/{lead_id}/enroll')
+def enroll_lead_route(lead_id: int, template_id: int = Form(...), db: Session = Depends(get_db), user: str = Depends(require_user)):
+    lead = db.get(Lead, lead_id)
+    template = db.get(Template, template_id)
+    if not lead or not template:
+        raise HTTPException(status_code=404, detail='Lead or template not found')
+    enroll_lead(db, lead, template)
+    return RedirectResponse('/leads', status_code=302)
+
+
+@app.post('/leads/{lead_id}/pause')
+def pause_lead(lead_id: int, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    lead = db.get(Lead, lead_id)
+    if lead:
+        lead.status = 'paused'
+        lead.next_send_at = None
+        db.add(lead)
+        db.commit()
+    return RedirectResponse('/leads', status_code=302)
+
+
+@app.post('/leads/{lead_id}/resume')
+def resume_lead(lead_id: int, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    lead = db.get(Lead, lead_id)
+    if lead and lead.enrolled and lead.status == 'paused':
+        lead.status = 'active'
+        lead.next_send_at = utcnow()
+        db.add(lead)
+        db.commit()
+    return RedirectResponse('/leads', status_code=302)
+
+
+@app.post('/leads/{lead_id}/mark-won')
+def mark_won(lead_id: int, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    lead = db.get(Lead, lead_id)
+    if lead:
+        lead.status = 'won'
+        lead.completed_at = utcnow()
+        lead.next_send_at = None
+        db.add(lead)
+        db.commit()
+    return RedirectResponse('/leads', status_code=302)
+
+
+@app.get('/templates', response_class=HTMLResponse)
+def templates_page(request: Request, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    items = db.query(Template).order_by(Template.created_at.desc()).all()
+    return templates.TemplateResponse('templates.html', {'request': request, 'items': items, 'user': user})
+
+
+@app.post('/templates/create')
+def create_template(
+    name: str = Form(...),
+    audience: str = Form('General'),
+    subject: str = Form(...),
+    email_1: str = Form(...),
+    followup_1: str = Form(...),
+    followup_2: str = Form(...),
+    followup_3: str = Form(...),
+    db: Session = Depends(get_db),
+    user: str = Depends(require_user),
+):
+    exists = db.query(Template).filter(func.lower(Template.name) == name.lower()).first()
+    if not exists:
+        template = Template(name=name, audience=audience, subject=subject, email_1=email_1, followup_1=followup_1, followup_2=followup_2, followup_3=followup_3)
+        db.add(template)
+        db.commit()
+    return RedirectResponse('/templates', status_code=302)
+
+
+@app.get('/metrics', response_class=HTMLResponse)
+def metrics_page(request: Request, db: Session = Depends(get_db), user: str = Depends(require_user)):
+    template_rows = (
+        db.query(
+            Template.name,
+            func.count(Lead.id).label('enrolled'),
+            func.count(SentEmail.id).label('sent'),
+            func.sum(case((SentEmail.opened.is_(True), 1), else_=0)).label('opened'),
+            func.sum(case((Lead.status == 'replied', 1), else_=0)).label('replied'),
+            func.sum(case((Lead.status == 'won', 1), else_=0)).label('won'),
+        )
+        .outerjoin(Lead, Lead.template_id == Template.id)
+        .outerjoin(SentEmail, SentEmail.template_id == Template.id)
+        .group_by(Template.name)
+        .all()
+    )
+    total_sent = db.query(func.count(SentEmail.id)).scalar() or 0
+    total_opened = db.query(func.count(SentEmail.id)).filter(SentEmail.opened.is_(True)).scalar() or 0
+    total_replied = db.query(func.count(Lead.id)).filter(Lead.status == 'replied').scalar() or 0
+    total_won = db.query(func.count(Lead.id)).filter(Lead.status == 'won').scalar() or 0
+    return templates.TemplateResponse('metrics.html', {
+        'request': request,
+        'rows': template_rows,
+        'summary': {
+            'total_sent': total_sent,
+            'open_rate': round((total_opened / total_sent * 100), 2) if total_sent else 0,
+            'reply_rate': round((total_replied / total_sent * 100), 2) if total_sent else 0,
+            'success_rate': round((total_won / total_sent * 100), 2) if total_sent else 0,
+        },
+        'user': user,
+    })
+
+
+@app.post('/run-now')
+def run_now(db: Session = Depends(get_db), user: str = Depends(require_user)):
+    check_replies(db)
+    send_due_emails(db)
+    return RedirectResponse('/dashboard', status_code=302)
+
+
+@app.get('/track/open/{tracking_id}.png')
+def track_open(tracking_id: str, db: Session = Depends(get_db)):
+    sent = db.query(SentEmail).filter(SentEmail.tracking_id == tracking_id).first()
+    if sent:
+        sent.open_count += 1
+        if not sent.opened:
+            sent.opened = True
+            sent.opened_at = utcnow()
+        db.add(sent)
+        db.commit()
+    transparent_pixel = bytes.fromhex('89504E470D0A1A0A0000000D49484452000000010000000108060000001F15C4890000000A49444154789C6360000002000154A24F5D0000000049454E44AE426082')
+    return Response(content=transparent_pixel, media_type='image/png')
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Sales Agent</title>
+  <style>
+    :root { --bg:#0f172a; --card:#111827; --text:#e5e7eb; --muted:#94a3b8; --line:#243042; --accent:#38bdf8; --green:#22c55e; --yellow:#f59e0b; --red:#ef4444; }
+    body{margin:0;font-family:Inter,Arial,sans-serif;background:#020617;color:var(--text)}
+    a{color:var(--accent);text-decoration:none}
+    .wrap{max-width:1180px;margin:0 auto;padding:24px}
+    .nav{display:flex;justify-content:space-between;align-items:center;padding:16px 24px;border-bottom:1px solid var(--line);background:rgba(2,6,23,.95);position:sticky;top:0}
+    .navlinks a{margin-right:16px}
+    .grid{display:grid;gap:16px}
+    .grid4{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
+    .grid2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 10px 20px rgba(0,0,0,.18)}
+    .metric{font-size:30px;font-weight:700;margin-top:8px}
+    input,textarea,select,button{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0b1220;color:#e5e7eb}
+    textarea{min-height:110px}
+    button{background:var(--accent);color:#03111b;font-weight:700;cursor:pointer}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top;text-align:left}
+    .muted{color:var(--muted)}
+    .pill{display:inline-block;padding:4px 8px;border-radius:999px;font-size:12px;font-weight:700;background:#0b1220;border:1px solid var(--line)}
+    .active{color:#67e8f9}.replied{color:#86efac}.completed,.won{color:#fcd34d}.paused{color:#fca5a5}
+    .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+    .actions{display:flex;gap:8px;flex-wrap:wrap}.actions form{display:inline-block}
+    .small{font-size:12px}
+  </style>
+</head>
+<body>
+  <div class="nav">
+    <div><strong>AI Sales Agent</strong></div>
+    <div class="navlinks">
+      <a href="/dashboard">Dashboard</a>
+      <a href="/leads">Leads</a>
+      <a href="/templates">Templates</a>
+      <a href="/metrics">Metrics</a>
+      <a href="/logout">Logout</a>
+    </div>
+  </div>
+  <div class="wrap">{% block content %}{% endblock %}</div>
+</body>
+</html>
+
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Login</title>
+  <style>
+    body{margin:0;font-family:Arial,sans-serif;background:#020617;color:#e5e7eb;display:grid;place-items:center;height:100vh}
+    .card{width:min(420px,92vw);background:#111827;border:1px solid #243042;border-radius:18px;padding:24px}
+    input,button{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0b1220;color:#e5e7eb;box-sizing:border-box;margin-top:10px}
+    button{background:#38bdf8;color:#03111b;font-weight:700;cursor:pointer}
+    .err{color:#fca5a5;margin-top:8px}
+  </style>
+</head>
+<body>
+  <form class="card" method="post" action="/login">
+    <h2>AI Sales Agent</h2>
+    <p>Sign in to manage templates, leads, and automation.</p>
+    <input name="username" placeholder="Username" required>
+    <input name="password" placeholder="Password" type="password" required>
+    <button type="submit">Login</button>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+  </form>
+</body>
+</html>
+
+{% extends 'base.html' %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="grid grid4">
+  <div class="card"><div class="muted">Total leads</div><div class="metric">{{ metrics.total_leads }}</div></div>
+  <div class="card"><div class="muted">Active sequences</div><div class="metric">{{ metrics.active_leads }}</div></div>
+  <div class="card"><div class="muted">Replies</div><div class="metric">{{ metrics.replied_leads }}</div></div>
+  <div class="card"><div class="muted">Emails sent</div><div class="metric">{{ metrics.sent_emails }}</div></div>
+</div>
+<div class="grid grid2" style="margin-top:16px;">
+  <div class="card">
+    <h3>Quick actions</h3>
+    <div class="actions">
+      <form method="post" action="/run-now"><button type="submit">Run automation now</button></form>
+      <a href="/leads">Manage leads</a>
+      <a href="/templates">Manage templates</a>
+      <a href="/metrics">View metrics</a>
+    </div>
+    <p class="muted small">Automation checks replies and sends due messages every {{ request.app.state.check_interval if request.app.state and request.app.state.check_interval else 'few' }} minutes.</p>
+  </div>
+  <div class="card">
+    <h3>Active templates</h3>
+    {% for t in templates_list %}
+      <div style="padding:8px 0;border-bottom:1px solid #243042;">
+        <strong>{{ t.name }}</strong><br>
+        <span class="muted">{{ t.audience }}</span>
+      </div>
+    {% else %}
+      <p class="muted">No templates yet.</p>
+    {% endfor %}
+  </div>
+</div>
+<div class="card" style="margin-top:16px;">
+  <h3>Recent leads</h3>
+  <table>
+    <tr><th>Name</th><th>Email</th><th>Company</th><th>Status</th><th>Template</th><th>Next send</th></tr>
+    {% for lead in recent_leads %}
+      <tr>
+        <td>{{ lead.first_name }} {{ lead.last_name }}</td>
+        <td>{{ lead.email }}</td>
+        <td>{{ lead.company }}</td>
+        <td><span class="pill {{ lead.status }}">{{ lead.status }}</span></td>
+        <td>{{ lead.template.name if lead.template else '-' }}</td>
+        <td>{{ lead.next_send_at or '-' }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">No leads yet.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}
+
+{% extends 'base.html' %}
+{% block content %}
+<h1>Leads</h1>
+<div class="grid grid2">
+  <div class="card">
+    <h3>Add one lead</h3>
+    <form method="post" action="/leads/create">
+      <div class="row">
+        <input name="first_name" placeholder="First name">
+        <input name="last_name" placeholder="Last name">
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <input name="company" placeholder="Company">
+        <input name="job_title" placeholder="Job title">
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <input name="email" placeholder="Email" required>
+        <input name="source" placeholder="Source" value="Manual">
+      </div>
+      <textarea name="custom_line" placeholder="Custom opener or personalization line" style="margin-top:10px;"></textarea>
+      <select name="template_id" style="margin-top:10px;">
+        <option value="">No template selected</option>
+        {% for t in templates_list %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+      </select>
+      <label class="small"><input type="checkbox" name="auto_enroll" value="true" style="width:auto;"> Auto-enroll now</label>
+      <button type="submit">Save lead</button>
+    </form>
+  </div>
+  <div class="card">
+    <h3>Import CSV</h3>
+    <p class="muted small">CSV columns: first_name,last_name,company,job_title,email,source,custom_line</p>
+    <form method="post" action="/leads/import" enctype="multipart/form-data">
+      <input type="file" name="file" accept=".csv" required>
+      <select name="template_id" style="margin-top:10px;">
+        <option value="">No template selected</option>
+        {% for t in templates_list %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+      </select>
+      <label class="small"><input type="checkbox" name="auto_enroll" value="true" style="width:auto;"> Auto-enroll imported leads</label>
+      <button type="submit">Import CSV</button>
+    </form>
+  </div>
+</div>
+<div class="card" style="margin-top:16px;">
+  <h3>All leads</h3>
+  <table>
+    <tr><th>Name</th><th>Email</th><th>Template</th><th>Status</th><th>Step</th><th>Next send</th><th>Actions</th></tr>
+    {% for lead in leads %}
+      <tr>
+        <td>{{ lead.first_name }} {{ lead.last_name }}<br><span class="muted small">{{ lead.company }}</span></td>
+        <td>{{ lead.email }}</td>
+        <td>{{ lead.template.name if lead.template else '-' }}</td>
+        <td><span class="pill {{ lead.status }}">{{ lead.status }}</span></td>
+        <td>{{ lead.next_step }}</td>
+        <td>{{ lead.next_send_at or '-' }}</td>
+        <td>
+          <div class="actions">
+            {% if not lead.enrolled or not lead.template %}
+            <form method="post" action="/leads/{{ lead.id }}/enroll">
+              <select name="template_id">
+                {% for t in templates_list %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+              </select>
+              <button type="submit">Enroll</button>
+            </form>
+            {% endif %}
+            {% if lead.status == 'active' %}
+            <form method="post" action="/leads/{{ lead.id }}/pause"><button type="submit">Pause</button></form>
+            {% endif %}
+            {% if lead.status == 'paused' %}
+            <form method="post" action="/leads/{{ lead.id }}/resume"><button type="submit">Resume</button></form>
+            {% endif %}
+            {% if lead.status in ['replied','active','paused'] %}
+            <form method="post" action="/leads/{{ lead.id }}/mark-won"><button type="submit">Mark won</button></form>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="muted">No leads yet.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}
+
+{% extends 'base.html' %}
+{% block content %}
+<h1>Templates</h1>
+<div class="grid grid2">
+  <div class="card">
+    <h3>Create sequence</h3>
+    <form method="post" action="/templates/create">
+      <div class="row">
+        <input name="name" placeholder="Template name" required>
+        <input name="audience" placeholder="Audience segment" value="General">
+      </div>
+      <input name="subject" placeholder="Subject line" required style="margin-top:10px;">
+      <textarea name="email_1" placeholder="Initial email body" required style="margin-top:10px;"></textarea>
+      <textarea name="followup_1" placeholder="Follow-up 1" required style="margin-top:10px;"></textarea>
+      <textarea name="followup_2" placeholder="Follow-up 2" required style="margin-top:10px;"></textarea>
+      <textarea name="followup_3" placeholder="Follow-up 3" required style="margin-top:10px;"></textarea>
+      <p class="small muted">Variables you can use: {{ '{{first_name}}' }}, {{ '{{last_name}}' }}, {{ '{{company}}' }}, {{ '{{job_title}}' }}, {{ '{{custom_line}}' }}</p>
+      <button type="submit">Save template</button>
+    </form>
+  </div>
+  <div class="card">
+    <h3>Saved templates</h3>
+    {% for item in items %}
+      <div style="border-bottom:1px solid #243042;padding:12px 0;">
+        <strong>{{ item.name }}</strong> <span class="pill">{{ item.audience }}</span><br>
+        <span class="muted">{{ item.subject }}</span>
+      </div>
+    {% else %}
+      <p class="muted">No templates yet.</p>
+    {% endfor %}
+  </div>
+</div>
+{% endblock %}
+
+{% extends 'base.html' %}
+{% block content %}
+<h1>Metrics</h1>
+<div class="grid grid4">
+  <div class="card"><div class="muted">Total sent</div><div class="metric">{{ summary.total_sent }}</div></div>
+  <div class="card"><div class="muted">Open rate</div><div class="metric">{{ summary.open_rate }}%</div></div>
+  <div class="card"><div class="muted">Reply rate</div><div class="metric">{{ summary.reply_rate }}%</div></div>
+  <div class="card"><div class="muted">Success rate</div><div class="metric">{{ summary.success_rate }}%</div></div>
+</div>
+<div class="card" style="margin-top:16px;">
+  <h3>By template</h3>
+  <table>
+    <tr><th>Template</th><th>Enrolled</th><th>Sent</th><th>Opened</th><th>Replied</th><th>Won</th><th>Open %</th><th>Reply %</th><th>Success %</th></tr>
+    {% for row in rows %}
+      {% set enrolled = row.enrolled or 0 %}
+      {% set sent = row.sent or 0 %}
+      {% set opened = row.opened or 0 %}
+      {% set replied = row.replied or 0 %}
+      {% set won = row.won or 0 %}
+      <tr>
+        <td>{{ row.name }}</td>
+        <td>{{ enrolled }}</td>
+        <td>{{ sent }}</td>
+        <td>{{ opened }}</td>
+        <td>{{ replied }}</td>
+        <td>{{ won }}</td>
+        <td>{{ ((opened / sent) * 100)|round(2) if sent else 0 }}%</td>
+        <td>{{ ((replied / enrolled) * 100)|round(2) if enrolled else 0 }}%</td>
+        <td>{{ ((won / enrolled) * 100)|round(2) if enrolled else 0 }}%</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="9" class="muted">No data yet.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}
